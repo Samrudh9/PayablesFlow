@@ -1,0 +1,53 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from app.api import health_router, router as api_router
+from app.auth import router as auth_router
+from app.config import Settings, get_settings
+from app.db import configure_database
+from app.mcp_server import BearerAuthMiddleware, build_mcp_app, build_mcp_server
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    database = configure_database(settings)
+
+    mcp = build_mcp_server()
+    mcp_app = build_mcp_app(
+        mcp,
+        allowed_hosts=settings.allowed_hosts_list,
+        allowed_origins=settings.allowed_origins_list,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if settings.auto_create_tables:
+            database.create_all()
+        async with mcp.session_manager.run():
+            yield
+
+    app = FastAPI(title="PayablesFlow", version="0.2.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.database = database
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.trusted_hosts_list)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(health_router)
+    app.include_router(auth_router)
+    app.include_router(api_router)
+    app.mount(
+        "/mcp",
+        BearerAuthMiddleware(mcp_app, settings.mcp_bearer_token),
+        name="mcp",
+    )
+    return app
