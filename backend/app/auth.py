@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import time
 from typing import Any
 
@@ -11,6 +12,7 @@ from app.config import Settings
 from app.schemas import AuthUser, LoginRequest
 
 SESSION_COOKIE_NAME = "pf_session"
+logger = logging.getLogger(__name__)
 
 
 def _b64encode(data: bytes) -> str:
@@ -20,6 +22,10 @@ def _b64encode(data: bytes) -> str:
 def _b64decode(data: str) -> bytes:
     padding = "=" * (-len(data) % 4)
     return base64.urlsafe_b64decode(data + padding)
+
+
+def _secure_equals(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
 def _sign(payload: str, secret: str) -> str:
@@ -35,40 +41,75 @@ def create_session_token(email: str, settings: Settings) -> str:
     return f"{encoded}.{_sign(encoded, settings.session_secret)}"
 
 
-def verify_session_token(token: str, settings: Settings) -> str | None:
+def _verify_session_token(token: str, settings: Settings) -> tuple[str | None, str]:
     try:
         encoded, signature = token.split(".", 1)
+    except ValueError:
+        return None, "malformed_token"
+
+    try:
         expected = _sign(encoded, settings.session_secret)
-        if not hmac.compare_digest(signature, expected):
-            return None
+    except (TypeError, UnicodeError):
+        return None, "malformed_token"
+
+    if not _secure_equals(signature, expected):
+        return None, "invalid_signature"
+
+    try:
         payload: Any = json.loads(_b64decode(encoded).decode("utf-8"))
-        if not isinstance(payload, dict):
-            return None
-        subject = payload.get("sub")
-        expires = payload.get("exp")
-        if not isinstance(subject, str) or not isinstance(expires, int):
-            return None
-        if expires <= int(time.time()):
-            return None
-        if not hmac.compare_digest(
-            subject.strip().lower(), settings.demo_user_email.strip().lower()
-        ):
-            return None
-        return subject
     except (ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
+        return None, "malformed_payload"
+
+    if not isinstance(payload, dict):
+        return None, "malformed_payload"
+    subject = payload.get("sub")
+    expires = payload.get("exp")
+    if (
+        not isinstance(subject, str)
+        or not isinstance(expires, int)
+        or isinstance(expires, bool)
+    ):
+        return None, "invalid_claims"
+    if expires <= int(time.time()):
+        return None, "expired"
+    if not _secure_equals(
+        subject.strip().lower(), settings.demo_user_email.strip().lower()
+    ):
+        return None, "subject_mismatch"
+    return subject, "ok"
+
+
+def verify_session_token(token: str, settings: Settings) -> str | None:
+    subject, _ = _verify_session_token(token, settings)
+    return subject
 
 
 def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
+def _log_auth_failure(request: Request, reason: str) -> None:
+    logger.warning(
+        "Session authentication failed: reason=%s method=%s path=%s",
+        reason,
+        request.method,
+        request.url.path,
+    )
+
+
 def get_current_user(
     request: Request, settings: Settings = Depends(get_app_settings)
 ) -> str:
     token = request.cookies.get(SESSION_COOKIE_NAME)
-    email = verify_session_token(token, settings) if token else None
+    if not token:
+        _log_auth_failure(request, "missing_cookie")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    email, reason = _verify_session_token(token, settings)
     if email is None:
+        _log_auth_failure(request, reason)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
@@ -85,13 +126,10 @@ def login(
     response: Response,
     settings: Settings = Depends(get_app_settings),
 ) -> AuthUser:
-    email_matches = hmac.compare_digest(
-        payload.email.strip().lower().encode("utf-8"),
-        settings.demo_user_email.strip().lower().encode("utf-8"),
+    email_matches = _secure_equals(
+        payload.email.strip().lower(), settings.demo_user_email.strip().lower()
     )
-    password_matches = hmac.compare_digest(
-        payload.password.encode("utf-8"), settings.demo_user_password.encode("utf-8")
-    )
+    password_matches = _secure_equals(payload.password, settings.demo_user_password)
     if not (email_matches and password_matches):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

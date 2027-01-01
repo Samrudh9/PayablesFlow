@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 
 import pytest
@@ -119,6 +120,102 @@ def test_secure_cookie_flag_when_configured(settings):
         assert "pf_session=" in set_cookie
         assert "HttpOnly" in set_cookie
         assert "Secure" in set_cookie
+
+
+def test_unicode_demo_email_login_and_protected_requests(settings, tmp_path):
+    unicode_email = "démo@payablesflow.app"
+    unicode_settings = settings.model_copy(
+        update={
+            "database_url": f"sqlite:///{tmp_path / 'unicode-auth.db'}",
+            "demo_user_email": unicode_email,
+        }
+    )
+    with TestClient(create_app(unicode_settings)) as client:
+        login = client.post(
+            "/api/auth/login", json={"email": unicode_email, "password": TEST_PASSWORD}
+        )
+        assert login.status_code == 200, login.text
+        for path in ["/api/auth/me", "/api/summary", "/api/invoices"]:
+            response = client.get(path)
+            assert response.status_code == 200, (path, response.status_code, response.text)
+
+
+def test_secure_cross_site_cookie_authenticates_protected_requests(settings, tmp_path):
+    origin = "https://payablesflow-web.up.railway.app"
+    api_host = "api.up.railway.app"
+    prod_settings = settings.model_copy(
+        update={
+            "database_url": f"sqlite:///{tmp_path / 'secure-auth.db'}",
+            "cookie_secure": True,
+            "cookie_samesite": "none",
+            "cors_origins": origin,
+            "trusted_hosts": api_host,
+        }
+    )
+    with TestClient(create_app(prod_settings), base_url=f"https://{api_host}") as client:
+        login = client.post(
+            "/api/auth/login",
+            json={"email": TEST_EMAIL, "password": TEST_PASSWORD},
+            headers={"Origin": origin},
+        )
+        assert login.status_code == 200, login.text
+        assert login.headers.get("access-control-allow-origin") == origin
+        assert login.headers.get("access-control-allow-credentials") == "true"
+        set_cookie = login.headers.get("set-cookie", "")
+        assert "pf_session=" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "Secure" in set_cookie
+        assert "SameSite=none" in set_cookie
+        for path in ["/api/auth/me", "/api/summary", "/api/invoices"]:
+            response = client.get(path, headers={"Origin": origin})
+            assert response.status_code == 200, (path, response.status_code, response.text)
+            assert response.headers.get("access-control-allow-origin") == origin
+            assert response.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_auth_failure_logs_reason_without_exposing_secrets(anon_client, settings, caplog):
+    valid_token = auth.create_session_token(TEST_EMAIL, settings)
+    tampered_token = valid_token[:-1] + ("0" if valid_token[-1] != "0" else "1")
+
+    expired_payload = auth._b64encode(
+        json.dumps({"sub": TEST_EMAIL, "exp": int(time.time()) - 60}).encode("utf-8")
+    )
+    expired_token = f"{expired_payload}.{auth._sign(expired_payload, TEST_SESSION_SECRET)}"
+
+    wrong_subject_token = auth.create_session_token("someone-else@example.test", settings)
+
+    malformed_payload = auth._b64encode(b"not-json")
+    malformed_payload_token = (
+        f"{malformed_payload}.{auth._sign(malformed_payload, TEST_SESSION_SECRET)}"
+    )
+
+    cases = [
+        ({}, "missing_cookie", []),
+        ({"Cookie": f"{auth.SESSION_COOKIE_NAME}=not-a-token"}, "malformed_token", ["not-a-token"]),
+        ({"Cookie": f"{auth.SESSION_COOKIE_NAME}={tampered_token}"}, "invalid_signature", [tampered_token]),
+        ({"Cookie": f"{auth.SESSION_COOKIE_NAME}={expired_token}"}, "expired", [expired_token]),
+        (
+            {"Cookie": f"{auth.SESSION_COOKIE_NAME}={wrong_subject_token}"},
+            "subject_mismatch",
+            [wrong_subject_token],
+        ),
+        (
+            {"Cookie": f"{auth.SESSION_COOKIE_NAME}={malformed_payload_token}"},
+            "malformed_payload",
+            [malformed_payload_token],
+        ),
+    ]
+
+    for headers, expected_reason, sensitive_values in cases:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="app.auth"):
+            response = anon_client.get("/api/auth/me", headers=headers)
+        assert response.status_code == 401
+        assert f"reason={expected_reason}" in caplog.text
+        assert TEST_SESSION_SECRET not in caplog.text
+        assert "pf_session=" not in caplog.text
+        for sensitive in sensitive_values:
+            assert sensitive not in caplog.text
 
 
 def test_logout_clears_session(anon_client):

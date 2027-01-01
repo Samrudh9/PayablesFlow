@@ -207,6 +207,27 @@ test('responsive navigation works on a mobile viewport', async ({ page }) => {
   await expect(page.getByText('E2E-1001')).toBeVisible()
 })
 
+test('authenticated session persists across reload on the API origin', async ({ page }) => {
+  const apiRequests: string[] = []
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.startsWith('/api/')) {
+      apiRequests.push(request.url())
+    }
+  })
+
+  await login(page)
+  await expect(page.getByText('Recent invoices')).toBeVisible()
+  expect(apiRequests.some((url) => new URL(url).pathname === '/api/summary')).toBe(true)
+  expect(apiRequests.some((url) => new URL(url).pathname === '/api/invoices')).toBe(true)
+  for (const url of apiRequests) {
+    expect(url.startsWith(`${BACKEND_URL}/api/`)).toBe(true)
+  }
+
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toHaveCount(0)
+})
+
 test('demo login uses HttpOnly cookie and protects REST endpoints', async ({ page, context }) => {
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
