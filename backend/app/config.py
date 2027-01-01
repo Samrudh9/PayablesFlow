@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,6 +32,17 @@ class Settings(BaseSettings):
 
     cors_origins: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
     trusted_hosts: str = Field(default="127.0.0.1,localhost,testserver")
+
+    @field_validator("session_secret", "demo_user_email", mode="before")
+    @classmethod
+    def strip_config_value(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_cookie_settings(self) -> "Settings":
+        if self.cookie_samesite == "none" and not self.cookie_secure:
+            raise ValueError("COOKIE_SAMESITE=none requires COOKIE_SECURE=true")
+        return self
 
     @property
     def sqlalchemy_database_url(self) -> str:

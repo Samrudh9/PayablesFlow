@@ -5,7 +5,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api import health_router, router as api_router
-from app.auth import router as auth_router
+from app.auth import (
+    log_auth_configuration,
+    router as auth_router,
+    validate_session_configuration,
+)
 from app.config import Settings, get_settings
 from app.db import configure_database
 from app.mcp_server import BearerAuthMiddleware, build_mcp_app, build_mcp_server
@@ -13,6 +17,10 @@ from app.mcp_server import BearerAuthMiddleware, build_mcp_app, build_mcp_server
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    log_auth_configuration(settings)
+    valid, reason = validate_session_configuration(settings)
+    if not valid:
+        raise RuntimeError(f"Session authentication self-check failed: {reason}")
     database = configure_database(settings)
 
     mcp = build_mcp_server()

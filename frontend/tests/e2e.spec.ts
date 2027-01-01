@@ -2,7 +2,15 @@ import { expect, test, type Page } from '@playwright/test'
 
 const E2E_EMAIL = 'e2e@payablesflow.test'
 const E2E_PASSWORD = 'e2e-password'
-const BACKEND_URL = `http://127.0.0.1:${process.env.E2E_BACKEND_PORT ?? '8000'}`
+const BACKEND_URL = `http://localhost:${process.env.E2E_BACKEND_PORT ?? '8000'}`
+
+test.beforeEach(async ({ page }) => {
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send('Network.enable')
+  await cdp.send('Network.setCookieControls', {
+    enableThirdPartyCookieRestriction: true,
+  })
+})
 
 async function login(page: Page, email = E2E_EMAIL, password = E2E_PASSWORD) {
   await page.goto('/')
@@ -228,6 +236,28 @@ test('authenticated session persists across reload on the API origin', async ({ 
   await expect(page.getByRole('heading', { name: 'Sign in' })).toHaveCount(0)
 })
 
+test('cross-site login survives third-party cookie restriction', async ({ page, context }) => {
+  const protectedStatuses: number[] = []
+  page.on('response', (response) => {
+    const path = new URL(response.url()).pathname
+    if (path.startsWith('/api/') && path !== '/api/auth/me') {
+      protectedStatuses.push(response.status())
+    }
+  })
+
+  await login(page)
+  await expect(page.getByText('Recent invoices')).toBeVisible()
+  await expect(page.locator('.error-banner')).toHaveCount(0)
+  expect(protectedStatuses.length).toBeGreaterThan(0)
+  expect(protectedStatuses.every((status) => status === 200)).toBe(true)
+
+  const session = (await context.cookies()).find((cookie) => cookie.name === 'pf_session')
+  expect(session?.httpOnly).toBe(true)
+  expect(session?.secure).toBe(true)
+  expect(session?.sameSite).toBe('None')
+  expect(session?.partitionKey).toContain('http://127.0.0.1')
+})
+
 test('demo login uses HttpOnly cookie and protects REST endpoints', async ({ page, context }) => {
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
@@ -249,6 +279,9 @@ test('demo login uses HttpOnly cookie and protects REST endpoints', async ({ pag
   const cookies = await context.cookies()
   const session = cookies.find((cookie) => cookie.name === 'pf_session')
   expect(session?.httpOnly).toBe(true)
+  expect(session?.secure).toBe(true)
+  expect(session?.sameSite).toBe('None')
+  expect(session?.partitionKey).toContain('http://127.0.0.1')
 
   const authenticated = await page.request.get(`${BACKEND_URL}/api/vendors`)
   expect(authenticated.status()).toBe(200)

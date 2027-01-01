@@ -28,6 +28,13 @@ def _secure_equals(left: str, right: str) -> bool:
     return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
 
 
+def session_secret_id(secret: str) -> str:
+    digest = hashlib.sha256(
+        b"payablesflow-session-secret-id\0" + secret.encode("utf-8")
+    ).hexdigest()
+    return digest[:12]
+
+
 def _sign(payload: str, secret: str) -> str:
     return hmac.new(secret.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).hexdigest()
 
@@ -84,14 +91,42 @@ def verify_session_token(token: str, settings: Settings) -> str | None:
     return subject
 
 
+def _use_partitioned_cookie(settings: Settings) -> bool:
+    return settings.cookie_secure and settings.cookie_samesite == "none"
+
+
+def log_auth_configuration(settings: Settings) -> None:
+    logger.info(
+        "Session auth configured: secret_id=%s cookie_secure=%s cookie_samesite=%s session_ttl_seconds=%s",
+        session_secret_id(settings.session_secret),
+        settings.cookie_secure,
+        settings.cookie_samesite,
+        settings.session_ttl_seconds,
+    )
+
+
+def validate_session_configuration(settings: Settings) -> tuple[bool, str]:
+    token = create_session_token(settings.demo_user_email, settings)
+    subject, reason = _verify_session_token(token, settings)
+    if subject is None:
+        logger.error(
+            "Session auth self-check failed: reason=%s secret_id=%s",
+            reason,
+            session_secret_id(settings.session_secret),
+        )
+        return False, reason
+    return True, "ok"
+
+
 def get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
-def _log_auth_failure(request: Request, reason: str) -> None:
+def _log_auth_failure(request: Request, reason: str, settings: Settings) -> None:
     logger.warning(
-        "Session authentication failed: reason=%s method=%s path=%s",
+        "Session authentication failed: reason=%s secret_id=%s method=%s path=%s",
         reason,
+        session_secret_id(settings.session_secret),
         request.method,
         request.url.path,
     )
@@ -102,14 +137,14 @@ def get_current_user(
 ) -> str:
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if not token:
-        _log_auth_failure(request, "missing_cookie")
+        _log_auth_failure(request, "missing_cookie", settings)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
     email, reason = _verify_session_token(token, settings)
     if email is None:
-        _log_auth_failure(request, reason)
+        _log_auth_failure(request, reason, settings)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
@@ -145,6 +180,10 @@ def login(
         secure=settings.cookie_secure,
         samesite=settings.cookie_samesite,
         path="/",
+        partitioned=_use_partitioned_cookie(settings),
+    )
+    logger.info(
+        "Session issued: secret_id=%s", session_secret_id(settings.session_secret)
     )
     return AuthUser(email=settings.demo_user_email)
 
@@ -159,6 +198,7 @@ def logout(
         httponly=True,
         secure=settings.cookie_secure,
         samesite=settings.cookie_samesite,
+        partitioned=_use_partitioned_cookie(settings),
     )
     return {"message": "Signed out"}
 

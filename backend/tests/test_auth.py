@@ -140,6 +140,113 @@ def test_unicode_demo_email_login_and_protected_requests(settings, tmp_path):
             assert response.status_code == 200, (path, response.status_code, response.text)
 
 
+def test_login_normalizes_configured_email_and_immediately_authenticates(settings, tmp_path):
+    normalized_settings = Settings.model_validate(
+        {
+            **settings.model_dump(),
+            "database_url": f"sqlite:///{tmp_path / 'normalized-auth.db'}",
+            "demo_user_email": "  DéMo@PayablesFlow.App  ",
+        }
+    )
+    assert normalized_settings.demo_user_email == "DéMo@PayablesFlow.App"
+    with TestClient(create_app(normalized_settings)) as client:
+        login = client.post(
+            "/api/auth/login",
+            json={"email": "démo@payablesflow.app", "password": TEST_PASSWORD},
+        )
+        assert login.status_code == 200, login.text
+        assert login.json() == {"email": "DéMo@PayablesFlow.App"}
+        for path in ["/api/auth/me", "/api/summary", "/api/invoices"]:
+            response = client.get(path)
+            assert response.status_code == 200, (path, response.status_code, response.text)
+
+
+def test_session_token_is_valid_across_backend_instances_with_same_config(
+    settings, tmp_path, caplog
+):
+    first_settings = Settings.model_validate(
+        {
+            **settings.model_dump(),
+            "database_url": f"sqlite:///{tmp_path / 'instance-a.db'}",
+            "demo_user_email": f" {TEST_EMAIL} ",
+            "session_secret": f" {TEST_SESSION_SECRET} ",
+        }
+    )
+    second_settings = Settings.model_validate(
+        {
+            **settings.model_dump(),
+            "database_url": f"sqlite:///{tmp_path / 'instance-b.db'}",
+            "demo_user_email": TEST_EMAIL,
+            "session_secret": TEST_SESSION_SECRET,
+        }
+    )
+    assert first_settings.demo_user_email == TEST_EMAIL
+    assert first_settings.session_secret == TEST_SESSION_SECRET
+    assert auth.session_secret_id(first_settings.session_secret) == auth.session_secret_id(
+        second_settings.session_secret
+    )
+
+    with caplog.at_level(logging.INFO, logger="app.auth"):
+        app_a = create_app(first_settings)
+        app_b = create_app(second_settings)
+    with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
+        login = client_a.post(
+            "/api/auth/login", json={"email": TEST_EMAIL, "password": TEST_PASSWORD}
+        )
+        assert login.status_code == 200, login.text
+        token = client_a.cookies[auth.SESSION_COOKIE_NAME]
+        response = client_b.get(
+            "/api/auth/me", headers={"Cookie": f"{auth.SESSION_COOKIE_NAME}={token}"}
+        )
+        assert response.status_code == 200, response.text
+
+    assert "secret_id=" in caplog.text
+    assert TEST_SESSION_SECRET not in caplog.text
+    assert token not in caplog.text
+
+
+def test_mismatched_session_secret_logs_invalid_signature_and_secret_id(
+    settings, tmp_path, caplog
+):
+    other_settings = settings.model_copy(
+        update={
+            "database_url": f"sqlite:///{tmp_path / 'other-secret.db'}",
+            "session_secret": "different-session-secret-0123456789abcdef",
+        }
+    )
+    assert auth.session_secret_id(settings.session_secret) != auth.session_secret_id(
+        other_settings.session_secret
+    )
+    token = auth.create_session_token(TEST_EMAIL, settings)
+    with TestClient(create_app(other_settings)) as client:
+        with caplog.at_level(logging.WARNING, logger="app.auth"):
+            response = client.get(
+                "/api/auth/me",
+                headers={"Cookie": f"{auth.SESSION_COOKIE_NAME}={token}"},
+            )
+    assert response.status_code == 401
+    assert "reason=invalid_signature" in caplog.text
+    assert f"secret_id={auth.session_secret_id(other_settings.session_secret)}" in caplog.text
+    assert settings.session_secret not in caplog.text
+    assert other_settings.session_secret not in caplog.text
+    assert token not in caplog.text
+
+
+def test_session_configuration_self_check(settings):
+    assert auth.validate_session_configuration(settings) == (True, "ok")
+
+
+def test_samesite_none_requires_secure_cookie(settings):
+    with pytest.raises(ValueError, match="COOKIE_SAMESITE=none requires COOKIE_SECURE=true"):
+        Settings.model_validate(
+            {
+                **settings.model_dump(),
+                "cookie_secure": False,
+                "cookie_samesite": "none",
+            }
+        )
+
+
 def test_secure_cross_site_cookie_authenticates_protected_requests(settings, tmp_path):
     origin = "https://payablesflow-web.up.railway.app"
     api_host = "api.up.railway.app"
@@ -166,11 +273,15 @@ def test_secure_cross_site_cookie_authenticates_protected_requests(settings, tmp
         assert "HttpOnly" in set_cookie
         assert "Secure" in set_cookie
         assert "SameSite=none" in set_cookie
+        assert "Partitioned" in set_cookie
         for path in ["/api/auth/me", "/api/summary", "/api/invoices"]:
             response = client.get(path, headers={"Origin": origin})
             assert response.status_code == 200, (path, response.status_code, response.text)
             assert response.headers.get("access-control-allow-origin") == origin
             assert response.headers.get("access-control-allow-credentials") == "true"
+        logout = client.post("/api/auth/logout", headers={"Origin": origin})
+        assert logout.status_code == 200
+        assert "Partitioned" in logout.headers.get("set-cookie", "")
 
 
 def test_auth_failure_logs_reason_without_exposing_secrets(anon_client, settings, caplog):
