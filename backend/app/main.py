@@ -12,7 +12,12 @@ from app.auth import (
 )
 from app.config import Settings, get_settings
 from app.db import configure_database
-from app.mcp_server import BearerAuthMiddleware, build_mcp_app, build_mcp_server
+from app.mcp_server import (
+    BearerAuthMiddleware,
+    MCPPathNormalizationMiddleware,
+    build_mcp_app,
+    build_mcp_server,
+)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -58,4 +63,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         BearerAuthMiddleware(mcp_app, settings.mcp_bearer_token),
         name="mcp",
     )
+    app.add_middleware(MCPPathNormalizationMiddleware)
     return app

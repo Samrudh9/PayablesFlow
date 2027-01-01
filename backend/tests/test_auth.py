@@ -22,7 +22,8 @@ INIT_BODY = {
 }
 
 
-def test_mcp_requires_authorization(anon_client):
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
+def test_mcp_requires_authorization(anon_client, path):
     for headers in [
         {},
         {"Authorization": "Bearer wrong-token"},
@@ -30,14 +31,15 @@ def test_mcp_requires_authorization(anon_client):
         {"Authorization": "Bearer"},
         {"Authorization": TEST_TOKEN},
     ]:
-        response = anon_client.post("/mcp/", json={}, headers=headers)
+        response = anon_client.post(path, json={}, headers=headers)
         assert response.status_code == 401, (headers, response.status_code, response.text)
         assert response.headers.get("www-authenticate") == "Bearer"
 
 
-def test_mcp_accepts_valid_token_past_auth(anon_client):
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
+def test_mcp_accepts_valid_token_past_auth(anon_client, path):
     response = anon_client.post(
-        "/mcp/",
+        path,
         json=INIT_BODY,
         headers={
             "Authorization": f"Bearer {TEST_TOKEN}",
@@ -47,11 +49,51 @@ def test_mcp_accepts_valid_token_past_auth(anon_client):
     assert response.status_code == 200, response.text
 
 
-def test_mcp_auth_applies_to_all_methods(anon_client):
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
+def test_mcp_auth_applies_to_all_methods(anon_client, path):
     for method in ["GET", "DELETE"]:
-        response = anon_client.request(method, "/mcp/")
+        response = anon_client.request(method, path)
         assert response.status_code == 401
         assert response.headers.get("www-authenticate") == "Bearer"
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
+def test_mcp_transport_security_rejects_invalid_origin_without_redirect(anon_client, path):
+    response = anon_client.post(
+        path,
+        json=INIT_BODY,
+        headers={
+            "Authorization": f"Bearer {TEST_TOKEN}",
+            "Accept": "application/json, text/event-stream",
+            "Origin": "https://evil.example",
+        },
+    )
+    assert response.status_code == 403
+    assert response.headers.get("location") is None
+    assert response.text == "Invalid Origin header"
+
+
+def test_mcp_transport_security_rejects_invalid_host_without_redirect(settings, tmp_path):
+    mcp_settings = settings.model_copy(
+        update={
+            "database_url": f"sqlite:///{tmp_path / 'mcp-host.db'}",
+            "trusted_hosts": "unlisted.example",
+            "mcp_allowed_hosts": "allowed.example",
+        }
+    )
+    with TestClient(create_app(mcp_settings), base_url="http://unlisted.example") as client:
+        for path in ["/mcp", "/mcp/"]:
+            response = client.post(
+                path,
+                json=INIT_BODY,
+                headers={
+                    "Authorization": f"Bearer {TEST_TOKEN}",
+                    "Accept": "application/json, text/event-stream",
+                },
+            )
+            assert response.status_code == 421
+            assert response.headers.get("location") is None
+            assert response.text == "Invalid Host header"
 
 
 def test_rest_endpoints_require_authentication(anon_client):

@@ -20,7 +20,7 @@ Single FastAPI ASGI application exposing:
 | `/health`, `/api/health` | Deployment health check including database ping | Public |
 | `/api/auth/login`, `/api/auth/logout`, `/api/auth/me` | Demo session login/logout/session check | Login public; `me` requires cookie |
 | `/api/*` (vendors, invoices, summary) | REST API | HttpOnly `pf_session` cookie |
-| `/mcp/` | MCP Streamable HTTP endpoint | `Authorization: Bearer <MCP_BEARER_TOKEN>` |
+| `/mcp`, `/mcp/` | MCP Streamable HTTP endpoint (both served directly, no redirect) | `Authorization: Bearer <MCP_BEARER_TOKEN>` |
 | `/docs` | OpenAPI documentation | Public |
 
 Key decisions:
@@ -53,7 +53,7 @@ backend/
     services.py    # shared business logic (REST + MCP)
     auth.py        # demo login, signed HttpOnly cookie, current-user dependency
     api.py         # health + protected /api routes
-    mcp_server.py  # MCP tools + bearer auth ASGI middleware
+    mcp_server.py  # MCP tools + bearer auth and /mcp path-normalization ASGI middleware
     cli.py         # init-db and idempotent seed-demo commands
     main.py        # create_app() factory, lifespan, CORS/trusted hosts, mount /mcp
   tests/
@@ -121,7 +121,7 @@ Local `.env.example` demo placeholders are for development only. Set a real pass
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `DATABASE_URL` | Yes (prod) | `sqlite:///./payablesflow.db` | SQLite locally or PostgreSQL URL (`postgres://`/`postgresql://` auto-normalized to psycopg) |
-| `MCP_BEARER_TOKEN` | Yes | none | Bearer token protecting `/mcp/` |
+| `MCP_BEARER_TOKEN` | Yes | none | Bearer token protecting `/mcp` and `/mcp/` |
 | `SESSION_SECRET` | Yes | none | HMAC signing secret for session cookies, minimum 32 characters |
 | `DEMO_USER_EMAIL` | Yes | none | Demo login email |
 | `DEMO_USER_PASSWORD` | Yes | none | Demo login password |
@@ -131,7 +131,7 @@ Local `.env.example` demo placeholders are for development only. Set a real pass
 | `CORS_ORIGINS` | Yes (prod) | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated exact frontend origins allowed with credentials |
 | `TRUSTED_HOSTS` | Yes (prod) | `127.0.0.1,localhost,testserver` | Comma-separated allowed Host headers; set to API hostname in production |
 | `MCP_ALLOWED_HOSTS` | Yes (prod) | localhost patterns | Comma-separated host patterns allowed by MCP transport security |
-| `MCP_ALLOWED_ORIGINS` | Yes (prod) | localhost patterns | Comma-separated Origin patterns allowed for `/mcp/` |
+| `MCP_ALLOWED_ORIGINS` | Yes (prod) | localhost patterns | Comma-separated Origin patterns allowed for `/mcp` and `/mcp/` |
 | `AUTO_CREATE_TABLES` | No | `true` | Create missing tables on startup (idempotent) |
 
 ### Frontend
@@ -183,7 +183,9 @@ Overdue means status is `pending_approval` or `approved` and `due_date` is befor
 
 ## MCP integration
 
-Endpoint: `POST/GET/DELETE <host>/mcp/` (Streamable HTTP), requiring `Authorization: Bearer <MCP_BEARER_TOKEN>`. This is independent of REST cookie authentication. `/mcp` without trailing slash redirects to `/mcp/`.
+Endpoint: `POST/GET/DELETE <host>/mcp` (Streamable HTTP), requiring `Authorization: Bearer <MCP_BEARER_TOKEN>`. This is independent of REST cookie authentication. Both `/mcp` and `/mcp/` are served directly with no redirect; use `/mcp` as the canonical Claude remote MCP URL.
+
+Canonical production Claude MCP URL (Railway): `https://backend-payables.up.railway.app/mcp`
 
 Tools: `create_vendor`, `create_invoice`, `list_vendors`, `list_invoices`, `update_invoice`, `update_invoice_status`, `get_payables_summary`.
 
@@ -194,7 +196,7 @@ Local example MCP client configuration:
   "mcpServers": {
     "payablesflow": {
       "type": "http",
-      "url": "https://<api-host>/mcp/",
+      "url": "https://<api-host>/mcp",
       "headers": {
         "Authorization": "Bearer <same value as MCP_BEARER_TOKEN>"
       }

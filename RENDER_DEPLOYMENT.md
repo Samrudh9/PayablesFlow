@@ -3,7 +3,7 @@
 PayablesFlow deploys as three Render resources:
 
 1. **PostgreSQL database** (`payablesflow-db`)
-2. **FastAPI web service** (`payablesflow-api`) serving `/api/*`, `/health`, and `/mcp/`
+2. **FastAPI web service** (`payablesflow-api`) serving `/api/*`, `/health`, and `/mcp` (also `/mcp/`)
 3. **React static site** (`payablesflow-web`) serving the Vite production build
 
 The Blueprint file `render.yaml` at the repository root defines all three. You can use the Blueprint flow or follow the manual dashboard steps below. **Nothing in this guide is deployed automatically by this repository.**
@@ -187,8 +187,9 @@ curl -i https://<api-host>/health
 curl -i https://<api-host>/api/vendors
 # Expected: HTTP 401 {"detail":"Authentication required"}
 
-curl -i -X POST https://<api-host>/mcp/ -H 'Content-Type: application/json' -d '{}'
-# Expected: HTTP 401 with WWW-Authenticate: Bearer
+curl -i -X POST https://<api-host>/mcp -H 'Content-Type: application/json' -d '{}'
+# Expected: HTTP 401 with WWW-Authenticate: Bearer, with no 3xx redirect
+# /mcp/ behaves identically
 ```
 
 Then in a browser:
@@ -211,8 +212,11 @@ The single demo user is configured through backend environment variables:
 
 ## Claude MCP connection
 
-Local endpoint: `http://localhost:8000/mcp/`  
-Production endpoint: `https://<api-host>/mcp/` (for example `https://payablesflow-api.onrender.com/mcp/`)
+Local endpoint: `http://localhost:8000/mcp`  
+Production endpoint: `https://<api-host>/mcp` (for example `https://payablesflow-api.onrender.com/mcp`)  
+Canonical Railway production endpoint for Claude: `https://backend-payables.up.railway.app/mcp`
+
+Both `/mcp` and `/mcp/` are accepted directly for POST/GET/DELETE with no trailing-slash redirect. Use `/mcp` as the canonical Claude remote MCP URL.
 
 Transport: Streamable HTTP. Authentication is independent of the demo login cookie and uses the generated `MCP_BEARER_TOKEN`:
 
@@ -227,7 +231,7 @@ Example MCP client configuration (Claude Desktop style):
   "mcpServers": {
     "payablesflow": {
       "type": "http",
-      "url": "https://<api-host>/mcp/",
+      "url": "https://<api-host>/mcp",
       "headers": {
         "Authorization": "Bearer <MCP_BEARER_TOKEN from Render Dashboard>"
       }
