@@ -84,7 +84,7 @@ def _parse_status(value: str) -> InvoiceStatus:
         raise ValueError(f"Invalid status '{value}'. Allowed values: {allowed}") from exc
 
 
-def build_mcp_server():
+def build_mcp_server(workspace_slug: str = "demo"):
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
 
@@ -97,6 +97,14 @@ def build_mcp_server():
             "or pending_approval -> rejected. Invoices start as draft and only drafts can be edited."
         ),
     )
+
+    def _workspace_id(session) -> int:
+        if workspace_slug == services.DEMO_WORKSPACE_SLUG:
+            return services.get_or_create_demo_workspace(session).id
+        workspace = services.get_workspace_by_slug(session, workspace_slug)
+        if workspace is None:
+            raise ToolError(f"MCP workspace '{workspace_slug}' does not exist")
+        return workspace.id
 
     def _translate(exc: Exception) -> ToolError:
         if isinstance(exc, ValidationError):
@@ -114,7 +122,7 @@ def build_mcp_server():
         try:
             payload = VendorCreate(name=name, email=email, phone=phone)
             with get_database().session_scope() as session:
-                vendor = services.create_vendor(session, payload)
+                vendor = services.create_vendor(session, _workspace_id(session), payload)
                 return VendorOut.from_model(vendor).model_dump(mode="json")
         except (ValidationError, services.ServiceError) as exc:
             raise _translate(exc) from exc
@@ -122,8 +130,14 @@ def build_mcp_server():
     @mcp.tool()
     def list_vendors() -> list[dict[str, Any]]:
         """List all vendors."""
-        with get_database().session_scope() as session:
-            return [VendorOut.from_model(v).model_dump(mode="json") for v in services.list_vendors(session)]
+        try:
+            with get_database().session_scope() as session:
+                return [
+                    VendorOut.from_model(v).model_dump(mode="json")
+                    for v in services.list_vendors(session, _workspace_id(session))
+                ]
+        except services.ServiceError as exc:
+            raise _translate(exc) from exc
 
     @mcp.tool()
     def create_invoice(
@@ -150,7 +164,9 @@ def build_mcp_server():
                 description=description,
             )
             with get_database().session_scope() as session:
-                invoice = services.create_invoice(session, payload)
+                invoice = services.create_invoice(
+                    session, _workspace_id(session), payload
+                )
                 return InvoiceOut.from_model(invoice).model_dump(mode="json")
         except (ValidationError, ValueError, services.ServiceError) as exc:
             raise _translate(exc) from exc
@@ -166,7 +182,11 @@ def build_mcp_server():
             parsed_status = _parse_status(status) if status is not None else None
             with get_database().session_scope() as session:
                 invoices = services.list_invoices(
-                    session, vendor_id=vendor_id, status=parsed_status, overdue=overdue
+                    session,
+                    _workspace_id(session),
+                    vendor_id=vendor_id,
+                    status=parsed_status,
+                    overdue=overdue,
                 )
                 return [InvoiceOut.from_model(inv).model_dump(mode="json") for inv in invoices]
         except (ValueError, services.ServiceError) as exc:
@@ -196,7 +216,9 @@ def build_mcp_server():
                 update_fields["description"] = description
             payload = InvoiceUpdate(**update_fields)
             with get_database().session_scope() as session:
-                invoice = services.update_invoice(session, invoice_id, payload)
+                invoice = services.update_invoice(
+                    session, _workspace_id(session), invoice_id, payload
+                )
                 return InvoiceOut.from_model(invoice).model_dump(mode="json")
         except (ValidationError, ValueError, services.ServiceError) as exc:
             raise _translate(exc) from exc
@@ -211,7 +233,9 @@ def build_mcp_server():
         try:
             new_status = _parse_status(status)
             with get_database().session_scope() as session:
-                invoice = services.update_invoice_status(session, invoice_id, new_status)
+                invoice = services.update_invoice_status(
+                    session, _workspace_id(session), invoice_id, new_status
+                )
                 return InvoiceOut.from_model(invoice).model_dump(mode="json")
         except (ValidationError, ValueError, services.ServiceError) as exc:
             raise _translate(exc) from exc
@@ -219,8 +243,13 @@ def build_mcp_server():
     @mcp.tool()
     def get_payables_summary() -> dict[str, Any]:
         """Return financial summary: counts and amounts by status, total payable, overdue, paid."""
-        with get_database().session_scope() as session:
-            return PayablesSummary(**services.get_payables_summary(session)).model_dump(mode="json")
+        try:
+            with get_database().session_scope() as session:
+                return PayablesSummary(
+                    **services.get_payables_summary(session, _workspace_id(session))
+                ).model_dump(mode="json")
+        except services.ServiceError as exc:
+            raise _translate(exc) from exc
 
     return mcp
 

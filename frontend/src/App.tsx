@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Route, Routes } from 'react-router-dom'
+import { Route, Routes, useNavigate } from 'react-router-dom'
 import { ApiError, getMe, logout } from './api'
 import { Layout } from './components/Layout'
 import { ErrorBanner, LoadingState } from './components/StateViews'
@@ -17,8 +17,10 @@ type AuthState =
   | { status: 'authenticated'; email: string }
 
 export default function App() {
+  const navigate = useNavigate()
   const [auth, setAuth] = useState<AuthState>({ status: 'loading' })
   const [authReloadToken, setAuthReloadToken] = useState(0)
+  const [authNotice, setAuthNotice] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -72,19 +74,42 @@ export default function App() {
 
   if (auth.status === 'unauthenticated') {
     return (
-      <LoginPage onLoggedIn={(email) => setAuth({ status: 'authenticated', email })} />
+      <LoginPage
+        onLoggedIn={(email) => {
+          setAuthNotice(null)
+          navigate('/', { replace: true })
+          setAuth({ status: 'authenticated', email })
+        }}
+        onRegistered={(email) => {
+          setAuthNotice('Account created. Your workspace is ready.')
+          navigate('/', { replace: true })
+          setAuth({ status: 'authenticated', email })
+        }}
+      />
     )
   }
 
   function handleLogout() {
     void logout()
       .catch(() => undefined)
-      .finally(() => setAuth({ status: 'unauthenticated' }))
+      .finally(() => {
+        setAuthNotice(null)
+        setAuth({ status: 'unauthenticated' })
+      })
   }
 
   return (
     <Routes>
-      <Route element={<Layout userEmail={auth.email} onLogout={handleLogout} />}>
+      <Route
+        element={
+          <Layout
+            userEmail={auth.email}
+            onLogout={handleLogout}
+            notice={authNotice}
+            onDismissNotice={() => setAuthNotice(null)}
+          />
+        }
+      >
         <Route path="/" element={<DashboardPage />} />
         <Route path="/invoices" element={<InvoicesPage />} />
         <Route path="/invoices/:invoiceId" element={<InvoiceDetailPage />} />

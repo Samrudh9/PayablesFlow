@@ -33,11 +33,17 @@ def _pg_settings() -> Settings:
     )
 
 
+def _reset_database(database):
+    Base.metadata.drop_all(database.engine)
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE IF EXISTS alembic_version")
+
+
 def test_postgres_auth_rest_and_mcp():
     settings = _pg_settings()
     app = create_app(settings)
     database = app.state.database
-    Base.metadata.drop_all(database.engine)
+    _reset_database(database)
 
     with TestClient(app) as client:
         health = client.get("/health")
@@ -97,14 +103,14 @@ def test_postgres_auth_rest_and_mcp():
         mcp = client.post("/mcp/", json=init_body, headers=headers)
         assert mcp.status_code == 200, mcp.text
 
-    Base.metadata.drop_all(database.engine)
+    _reset_database(database)
     database.dispose()
 
 
 def test_postgres_init_and_seed_idempotent():
     settings = _pg_settings()
     database = configure_database(settings)
-    Base.metadata.drop_all(database.engine)
+    _reset_database(database)
 
     today = date(2026, 3, 15)
     first = seed_demo(settings, today=today)
@@ -116,10 +122,11 @@ def test_postgres_init_and_seed_idempotent():
     assert second["invoices_created"] == 0
 
     with database.session_scope() as session:
-        summary = services.get_payables_summary(session, today=today)
+        workspace = services.get_or_create_demo_workspace(session)
+        summary = services.get_payables_summary(session, workspace.id, today=today)
         assert summary["total_payable_amount"] == "139499.50"
         assert summary["overdue_amount"] == "18999.50"
         assert summary["paid_amount"] == "56000.00"
 
-    Base.metadata.drop_all(database.engine)
+    _reset_database(database)
     database.dispose()

@@ -8,8 +8,12 @@ from app.models import InvoiceStatus
 from app.schemas import InvoiceCreate, InvoiceUpdate, VendorCreate
 
 
+def _workspace_id(session):
+    return services.get_or_create_demo_workspace(session).id
+
+
 def _vendor(session, name="Acme Supplies"):
-    return services.create_vendor(session, VendorCreate(name=name))
+    return services.create_vendor(session, _workspace_id(session), VendorCreate(name=name))
 
 
 def _invoice(session, vendor_id, number="INV-001", amount="25000.00", issue=None, due=None):
@@ -17,6 +21,7 @@ def _invoice(session, vendor_id, number="INV-001", amount="25000.00", issue=None
     due = due or date(2026, 1, 31)
     return services.create_invoice(
         session,
+        _workspace_id(session),
         InvoiceCreate(
             vendor_id=vendor_id,
             invoice_number=number,
@@ -31,7 +36,7 @@ def test_create_and_list_vendors(db_session):
     vendor = _vendor(db_session)
     assert vendor.id is not None
     assert vendor.name == "Acme Supplies"
-    vendors = services.list_vendors(db_session)
+    vendors = services.list_vendors(db_session, _workspace_id(db_session))
     assert [v.id for v in vendors] == [vendor.id]
 
 
@@ -83,22 +88,22 @@ def test_valid_status_transitions(db_session):
     vendor = _vendor(db_session)
     invoice = _invoice(db_session, vendor.id)
     invoice = services.update_invoice_status(
-        db_session, invoice.id, InvoiceStatus.PENDING_APPROVAL
+        db_session, _workspace_id(db_session), invoice.id, InvoiceStatus.PENDING_APPROVAL
     )
     assert invoice.status == "pending_approval"
-    invoice = services.update_invoice_status(db_session, invoice.id, InvoiceStatus.APPROVED)
-    invoice = services.update_invoice_status(db_session, invoice.id, InvoiceStatus.PAID)
+    invoice = services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, InvoiceStatus.APPROVED)
+    invoice = services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, InvoiceStatus.PAID)
     assert invoice.status == "paid"
 
 
 def test_rejection_is_terminal(db_session):
     vendor = _vendor(db_session)
     invoice = _invoice(db_session, vendor.id)
-    services.update_invoice_status(db_session, invoice.id, InvoiceStatus.PENDING_APPROVAL)
-    services.update_invoice_status(db_session, invoice.id, InvoiceStatus.REJECTED)
+    services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, InvoiceStatus.PENDING_APPROVAL)
+    services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, InvoiceStatus.REJECTED)
     for status in InvoiceStatus:
         with pytest.raises(services.InvalidTransitionError):
-            services.update_invoice_status(db_session, invoice.id, status)
+            services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, status)
 
 
 @pytest.mark.parametrize(
@@ -119,23 +124,25 @@ def test_forbidden_status_transitions(db_session, path, target):
     vendor = _vendor(db_session)
     invoice = _invoice(db_session, vendor.id)
     for step in path:
-        services.update_invoice_status(db_session, invoice.id, step)
+        services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, step)
     with pytest.raises(services.InvalidTransitionError):
-        services.update_invoice_status(db_session, invoice.id, target)
+        services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, target)
 
 
 def test_only_draft_invoices_can_be_edited(db_session):
     vendor = _vendor(db_session)
     draft = _invoice(db_session, vendor.id, "INV-1")
     updated = services.update_invoice(
-        db_session, draft.id, InvoiceUpdate(amount="30000.50", description="updated")
+        db_session, _workspace_id(db_session), draft.id, InvoiceUpdate(amount="30000.50", description="updated")
     )
     assert updated.amount_paise == 3000050
     assert updated.description == "updated"
 
-    services.update_invoice_status(db_session, draft.id, InvoiceStatus.PENDING_APPROVAL)
+    services.update_invoice_status(db_session, _workspace_id(db_session), draft.id, InvoiceStatus.PENDING_APPROVAL)
     with pytest.raises(services.BusinessRuleError):
-        services.update_invoice(db_session, draft.id, InvoiceUpdate(amount="100.00"))
+        services.update_invoice(
+            db_session, _workspace_id(db_session), draft.id, InvoiceUpdate(amount="100.00")
+        )
 
 
 def test_update_invoice_validates_dates_and_uniqueness(db_session):
@@ -144,10 +151,10 @@ def test_update_invoice_validates_dates_and_uniqueness(db_session):
     _invoice(db_session, vendor.id, "INV-2")
 
     with pytest.raises(services.BusinessRuleError):
-        services.update_invoice(db_session, first.id, InvoiceUpdate(due_date=date(2025, 12, 31)))
+        services.update_invoice(db_session, _workspace_id(db_session), first.id, InvoiceUpdate(due_date=date(2025, 12, 31)))
 
     with pytest.raises(services.DuplicateError):
-        services.update_invoice(db_session, first.id, InvoiceUpdate(invoice_number="INV-2"))
+        services.update_invoice(db_session, _workspace_id(db_session), first.id, InvoiceUpdate(invoice_number="INV-2"))
 
 
 def test_transaction_rolls_back_on_failed_update(db_session):
@@ -159,23 +166,24 @@ def test_transaction_rolls_back_on_failed_update(db_session):
     with pytest.raises(services.BusinessRuleError):
         services.update_invoice(
             db_session,
+            _workspace_id(db_session),
             invoice.id,
             InvoiceUpdate(amount="9999.00", issue_date=original_issue + timedelta(days=60)),
         )
 
     db_session.expire_all()
-    reloaded = services.get_invoice(db_session, invoice.id)
+    reloaded = services.get_invoice(db_session, _workspace_id(db_session), invoice.id)
     assert reloaded.amount_paise == original_paise
-    assert services.update_invoice_status(db_session, invoice.id, InvoiceStatus.PENDING_APPROVAL)
+    assert services.update_invoice_status(db_session, _workspace_id(db_session), invoice.id, InvoiceStatus.PENDING_APPROVAL)
 
 
 def test_transaction_rolls_back_on_failed_create(db_session):
     vendor = _vendor(db_session)
     _invoice(db_session, vendor.id, "INV-1")
-    count_before = len(services.list_invoices(db_session))
+    count_before = len(services.list_invoices(db_session, _workspace_id(db_session)))
     with pytest.raises(services.DuplicateError):
         _invoice(db_session, vendor.id, "INV-1")
-    assert len(services.list_invoices(db_session)) == count_before
+    assert len(services.list_invoices(db_session, _workspace_id(db_session))) == count_before
 
 
 def test_overdue_detection_and_summary(db_session):
@@ -184,22 +192,22 @@ def test_overdue_detection_and_summary(db_session):
     overdue = _invoice(
         db_session, vendor.id, "INV-1", amount="1000.00", issue=date(2026, 1, 1), due=date(2026, 3, 1)
     )
-    services.update_invoice_status(db_session, overdue.id, InvoiceStatus.PENDING_APPROVAL)
+    services.update_invoice_status(db_session, _workspace_id(db_session), overdue.id, InvoiceStatus.PENDING_APPROVAL)
     upcoming = _invoice(
         db_session, vendor.id, "INV-2", amount="2000.00", issue=date(2026, 3, 1), due=date(2026, 4, 1)
     )
-    services.update_invoice_status(db_session, upcoming.id, InvoiceStatus.PENDING_APPROVAL)
-    services.update_invoice_status(db_session, upcoming.id, InvoiceStatus.APPROVED)
+    services.update_invoice_status(db_session, _workspace_id(db_session), upcoming.id, InvoiceStatus.PENDING_APPROVAL)
+    services.update_invoice_status(db_session, _workspace_id(db_session), upcoming.id, InvoiceStatus.APPROVED)
     rejected = _invoice(
         db_session, vendor.id, "INV-3", amount="500.00", issue=date(2026, 1, 1), due=date(2026, 2, 1)
     )
-    services.update_invoice_status(db_session, rejected.id, InvoiceStatus.PENDING_APPROVAL)
-    services.update_invoice_status(db_session, rejected.id, InvoiceStatus.REJECTED)
+    services.update_invoice_status(db_session, _workspace_id(db_session), rejected.id, InvoiceStatus.PENDING_APPROVAL)
+    services.update_invoice_status(db_session, _workspace_id(db_session), rejected.id, InvoiceStatus.REJECTED)
 
-    overdue_list = services.list_invoices(db_session, overdue=True, today=today)
+    overdue_list = services.list_invoices(db_session, _workspace_id(db_session), overdue=True, today=today)
     assert [inv.id for inv in overdue_list] == [overdue.id]
 
-    summary = services.get_payables_summary(db_session, today=today)
+    summary = services.get_payables_summary(db_session, _workspace_id(db_session), today=today)
     assert summary["total_vendors"] == 1
     assert summary["total_invoices"] == 3
     assert summary["total_payable_amount"] == "3000.00"

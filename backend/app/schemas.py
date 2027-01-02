@@ -1,5 +1,6 @@
 from datetime import date, datetime
 
+from email_validator import EmailNotValidError, validate_email
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import Invoice, InvoiceStatus, Vendor
@@ -29,6 +30,53 @@ class LoginRequest(BaseModel):
 
 class AuthUser(BaseModel):
     email: str
+
+
+def validate_password_strength(password: str) -> str:
+    if (
+        len(password) < 8
+        or not any(char.islower() for char in password)
+        or not any(char.isupper() for char in password)
+        or not any(char.isdigit() for char in password)
+    ):
+        raise ValueError(
+            "Password must be at least 8 characters and include uppercase, lowercase, and a number"
+        )
+    return password
+
+
+class RegisterRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=255)
+    email: str = Field(min_length=3, max_length=254)
+    business_name: str = Field(min_length=2, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("full_name", "business_name")
+    @classmethod
+    def strip_required_text(cls, value: str, info) -> str:
+        stripped = value.strip()
+        if len(stripped) < 2:
+            label = "Full name" if info.field_name == "full_name" else "Business name"
+            raise ValueError(f"{label} must be at least 2 characters")
+        return stripped
+
+    @field_validator("email")
+    @classmethod
+    def validate_and_normalize_email(cls, value: str) -> str:
+        try:
+            validated = validate_email(
+                value.strip(),
+                check_deliverability=False,
+                test_environment=True,
+            )
+        except EmailNotValidError as exc:
+            raise ValueError("Enter a valid email address") from exc
+        return validated.normalized.lower()
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        return validate_password_strength(value)
 
 
 class VendorCreate(BaseModel):

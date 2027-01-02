@@ -1097,3 +1097,101 @@ th.numeric {
   padding-top: 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.1);
 }
+
+.page-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.page-notice .alert {
+  flex: 1;
+}
+
+.login-card-wide {
+  width: min(460px, 100%);
+}
+
+.password-input {
+  position: relative;
+  display: flex;
+}
+
+.password-input input {
+  padding-right: 66px;
+}
+
+.password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.password-toggle:hover {
+  background: #eff6ff;
+}
+
+.field-error {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.form-field input[aria-invalid='true'] {
+  border-color: #dc2626;
+}
+
+.password-requirements {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.password-requirements li::before {
+  content: '○';
+  margin-right: 5px;
+}
+
+.password-requirements li.requirement-met {
+  color: #166534;
+}
+
+.password-requirements li.requirement-met::before {
+  content: '✓';
+}
+
+.auth-switch {
+  margin: 16px 0 0;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--text-soft);
+}
+
+.auth-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+@media (max-width: 600px) {
+  .password-requirements {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

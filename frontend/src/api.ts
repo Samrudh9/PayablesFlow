@@ -6,6 +6,7 @@ import type {
   InvoiceStatus,
   InvoiceUpdateInput,
   PayablesSummary,
+  RegisterInput,
   Vendor,
   VendorCreateInput,
 } from './types'
@@ -89,6 +90,13 @@ export function login(email: string, password: string): Promise<AuthUser> {
   return request<AuthUser>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ email, password }),
+  })
+}
+
+export function register(input: RegisterInput): Promise<AuthUser> {
+  return request<AuthUser>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(input),
   })
 }
 

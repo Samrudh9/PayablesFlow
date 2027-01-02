@@ -61,7 +61,8 @@ def test_seed_demo_is_safe_and_idempotent(settings):
                 InvoiceStatus.PAID.value,
             ]
         )
-        summary = services.get_payables_summary(session, today=today)
+        workspace = services.get_or_create_demo_workspace(session)
+        summary = services.get_payables_summary(session, workspace.id, today=today)
         assert summary["total_payable_amount"] == "139499.50"
         assert summary["overdue_amount"] == "18999.50"
         assert summary["overdue_count"] == 1

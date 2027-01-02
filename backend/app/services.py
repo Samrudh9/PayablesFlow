@@ -1,3 +1,5 @@
+import re
+import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date
@@ -6,9 +8,20 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import ALLOWED_TRANSITIONS, Invoice, InvoiceStatus, Vendor
+from app.models import (
+    ALLOWED_TRANSITIONS,
+    Invoice,
+    InvoiceStatus,
+    User,
+    Vendor,
+    Workspace,
+    WorkspaceMembership,
+)
 from app.money import AmountError, paise_to_amount, parse_amount_to_paise
 from app.schemas import InvoiceCreate, InvoiceUpdate, VendorCreate
+
+DEMO_WORKSPACE_SLUG = "demo"
+DEMO_WORKSPACE_NAME = "Demo Workspace"
 
 
 class ServiceError(Exception):
@@ -41,19 +54,115 @@ class InvalidTransitionError(ServiceError):
     pass
 
 
-def create_vendor(session: Session, data: VendorCreate) -> Vendor:
-    vendor = Vendor(name=data.name, email=data.email, phone=data.phone)
+def normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+def _workspace_slug(business_name: str) -> str:
+    ascii_name = business_name.lower().encode("ascii", "ignore").decode("ascii")
+    base = re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")[:60] or "workspace"
+    return f"{base}-{secrets.token_hex(4)}"
+
+
+def get_workspace_by_slug(session: Session, slug: str) -> Workspace | None:
+    return session.scalar(select(Workspace).where(Workspace.slug == slug))
+
+
+def get_or_create_demo_workspace(session: Session) -> Workspace:
+    workspace = get_workspace_by_slug(session, DEMO_WORKSPACE_SLUG)
+    if workspace is not None:
+        return workspace
+    workspace = Workspace(name=DEMO_WORKSPACE_NAME, slug=DEMO_WORKSPACE_SLUG)
+    try:
+        with _transaction(session):
+            session.add(workspace)
+    except IntegrityError:
+        workspace = get_workspace_by_slug(session, DEMO_WORKSPACE_SLUG)
+        if workspace is None:
+            raise
+    return workspace
+
+
+def get_demo_workspace_id(session: Session) -> int:
+    return get_or_create_demo_workspace(session).id
+
+
+def get_user_by_email(session: Session, email: str) -> User | None:
+    return session.scalar(select(User).where(User.email == normalize_email(email)))
+
+
+def get_primary_workspace_for_user(session: Session, user_id: int) -> Workspace | None:
+    return session.scalar(
+        select(Workspace)
+        .join(WorkspaceMembership, WorkspaceMembership.workspace_id == Workspace.id)
+        .where(WorkspaceMembership.user_id == user_id)
+        .order_by(WorkspaceMembership.id)
+        .limit(1)
+    )
+
+
+def user_belongs_to_workspace(session: Session, user_id: int, workspace_id: int) -> bool:
+    membership_id = session.scalar(
+        select(WorkspaceMembership.id).where(
+            WorkspaceMembership.user_id == user_id,
+            WorkspaceMembership.workspace_id == workspace_id,
+        )
+    )
+    return membership_id is not None
+
+
+def create_account(
+    session: Session,
+    *,
+    email: str,
+    full_name: str,
+    business_name: str,
+    password_hash: str,
+) -> tuple[User, Workspace]:
+    normalized_email = normalize_email(email)
+    if session.scalar(select(User.id).where(User.email == normalized_email)) is not None:
+        raise DuplicateError("An account with this email already exists")
+
+    workspace = Workspace(name=business_name, slug=_workspace_slug(business_name))
+    user = User(
+        email=normalized_email,
+        full_name=full_name,
+        password_hash=password_hash,
+    )
+    membership = WorkspaceMembership(user=user, workspace=workspace, role="owner")
+    try:
+        with _transaction(session):
+            session.add_all([user, workspace, membership])
+            session.flush()
+    except IntegrityError as exc:
+        raise DuplicateError("An account with this email already exists") from exc
+    return user, workspace
+
+
+def create_vendor(session: Session, workspace_id: int, data: VendorCreate) -> Vendor:
+    vendor = Vendor(
+        workspace_id=workspace_id,
+        name=data.name,
+        email=data.email,
+        phone=data.phone,
+    )
     with _transaction(session):
         session.add(vendor)
     return vendor
 
 
-def list_vendors(session: Session) -> list[Vendor]:
-    return list(session.scalars(select(Vendor).order_by(Vendor.id)))
+def list_vendors(session: Session, workspace_id: int) -> list[Vendor]:
+    return list(
+        session.scalars(
+            select(Vendor).where(Vendor.workspace_id == workspace_id).order_by(Vendor.id)
+        )
+    )
 
 
-def get_vendor(session: Session, vendor_id: int) -> Vendor:
-    vendor = session.get(Vendor, vendor_id)
+def get_vendor(session: Session, workspace_id: int, vendor_id: int) -> Vendor:
+    vendor = session.scalar(
+        select(Vendor).where(Vendor.id == vendor_id, Vendor.workspace_id == workspace_id)
+    )
     if vendor is None:
         raise NotFoundError(f"Vendor {vendor_id} not found")
     return vendor
@@ -78,23 +187,34 @@ def _invoice_query():
     return select(Invoice).options(selectinload(Invoice.vendor))
 
 
-def _load_invoice(session: Session, invoice_id: int) -> Invoice:
-    invoice = session.scalar(_invoice_query().where(Invoice.id == invoice_id))
+def _load_invoice(session: Session, workspace_id: int, invoice_id: int) -> Invoice:
+    invoice = session.scalar(
+        _invoice_query().where(
+            Invoice.id == invoice_id,
+            Invoice.workspace_id == workspace_id,
+        )
+    )
     if invoice is None:
         raise NotFoundError(f"Invoice {invoice_id} not found")
     return invoice
 
 
-def create_invoice(session: Session, data: InvoiceCreate) -> Invoice:
+def create_invoice(session: Session, workspace_id: int, data: InvoiceCreate) -> Invoice:
     paise = _parse_positive_paise(data.amount)
     _validate_dates(data.issue_date, data.due_date)
     try:
         with _transaction(session):
-            vendor = session.get(Vendor, data.vendor_id)
+            vendor = session.scalar(
+                select(Vendor).where(
+                    Vendor.id == data.vendor_id,
+                    Vendor.workspace_id == workspace_id,
+                )
+            )
             if vendor is None:
                 raise NotFoundError(f"Vendor {data.vendor_id} not found")
             duplicate = session.scalar(
                 select(Invoice.id).where(
+                    Invoice.workspace_id == workspace_id,
                     Invoice.vendor_id == data.vendor_id,
                     Invoice.invoice_number == data.invoice_number,
                 )
@@ -104,6 +224,7 @@ def create_invoice(session: Session, data: InvoiceCreate) -> Invoice:
                     f"Invoice {data.invoice_number} already exists for vendor {data.vendor_id}"
                 )
             invoice = Invoice(
+                workspace_id=workspace_id,
                 vendor_id=data.vendor_id,
                 vendor=vendor,
                 invoice_number=data.invoice_number,
@@ -122,11 +243,13 @@ def create_invoice(session: Session, data: InvoiceCreate) -> Invoice:
     return invoice
 
 
-def update_invoice(session: Session, invoice_id: int, data: InvoiceUpdate) -> Invoice:
+def update_invoice(
+    session: Session, workspace_id: int, invoice_id: int, data: InvoiceUpdate
+) -> Invoice:
     changes = data.model_dump(exclude_unset=True)
     try:
         with _transaction(session):
-            invoice = _load_invoice(session, invoice_id)
+            invoice = _load_invoice(session, workspace_id, invoice_id)
             if InvoiceStatus(invoice.status) != InvoiceStatus.DRAFT:
                 raise BusinessRuleError("Only draft invoices can be edited")
 
@@ -145,6 +268,7 @@ def update_invoice(session: Session, invoice_id: int, data: InvoiceUpdate) -> In
 
             duplicate = session.scalar(
                 select(Invoice.id).where(
+                    Invoice.workspace_id == workspace_id,
                     Invoice.vendor_id == invoice.vendor_id,
                     Invoice.invoice_number == invoice.invoice_number,
                     Invoice.id != invoice.id,
@@ -160,9 +284,11 @@ def update_invoice(session: Session, invoice_id: int, data: InvoiceUpdate) -> In
     return invoice
 
 
-def update_invoice_status(session: Session, invoice_id: int, new_status: InvoiceStatus) -> Invoice:
+def update_invoice_status(
+    session: Session, workspace_id: int, invoice_id: int, new_status: InvoiceStatus
+) -> Invoice:
     with _transaction(session):
-        invoice = _load_invoice(session, invoice_id)
+        invoice = _load_invoice(session, workspace_id, invoice_id)
         current = InvoiceStatus(invoice.status)
         if new_status not in ALLOWED_TRANSITIONS[current]:
             raise InvalidTransitionError(
@@ -173,18 +299,19 @@ def update_invoice_status(session: Session, invoice_id: int, new_status: Invoice
     return invoice
 
 
-def get_invoice(session: Session, invoice_id: int) -> Invoice:
-    return _load_invoice(session, invoice_id)
+def get_invoice(session: Session, workspace_id: int, invoice_id: int) -> Invoice:
+    return _load_invoice(session, workspace_id, invoice_id)
 
 
 def list_invoices(
     session: Session,
+    workspace_id: int,
     vendor_id: int | None = None,
     status: InvoiceStatus | None = None,
     overdue: bool | None = None,
     today: date | None = None,
 ) -> list[Invoice]:
-    query = _invoice_query().order_by(Invoice.id)
+    query = _invoice_query().where(Invoice.workspace_id == workspace_id).order_by(Invoice.id)
     if vendor_id is not None:
         query = query.where(Invoice.vendor_id == vendor_id)
     if status is not None:
@@ -204,9 +331,13 @@ def list_invoices(
     return invoices
 
 
-def get_payables_summary(session: Session, today: date | None = None) -> dict:
+def get_payables_summary(
+    session: Session, workspace_id: int, today: date | None = None
+) -> dict:
     reference = today or date.today()
-    invoices = list(session.scalars(select(Invoice)))
+    invoices = list(
+        session.scalars(select(Invoice).where(Invoice.workspace_id == workspace_id))
+    )
     counts = {status.value: 0 for status in InvoiceStatus}
     amounts_paise = {status.value: 0 for status in InvoiceStatus}
 
@@ -222,7 +353,12 @@ def get_payables_summary(session: Session, today: date | None = None) -> dict:
 
     payable_statuses = (InvoiceStatus.PENDING_APPROVAL, InvoiceStatus.APPROVED)
     total_payable_paise = sum(amounts_paise[s.value] for s in payable_statuses)
-    total_vendors = session.scalar(select(func.count(Vendor.id))) or 0
+    total_vendors = (
+        session.scalar(
+            select(func.count(Vendor.id)).where(Vendor.workspace_id == workspace_id)
+        )
+        or 0
+    )
 
     return {
         "currency": "INR",

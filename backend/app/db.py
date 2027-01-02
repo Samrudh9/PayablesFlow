@@ -14,6 +14,7 @@ class Base(DeclarativeBase):
 
 class Database:
     def __init__(self, database_url: str) -> None:
+        self.database_url = database_url
         connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
         self.engine: Engine = create_engine(database_url, connect_args=connect_args, future=True)
         self.session_factory = sessionmaker(
@@ -22,6 +23,11 @@ class Database:
 
     def create_all(self) -> None:
         Base.metadata.create_all(self.engine)
+
+    def migrate(self) -> None:
+        from app.migrations import upgrade_database
+
+        upgrade_database(self.database_url)
 
     def dispose(self) -> None:
         self.engine.dispose()

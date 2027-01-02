@@ -299,3 +299,61 @@ def test_mcp_tools_modify_same_database_as_rest(live_server, path):
 
     asyncio.run(verify_rest_vendor())
     rest.close()
+
+
+def test_mcp_token_is_scoped_to_demo_workspace(live_server):
+    url = f"{live_server}/mcp"
+    rest = httpx.Client(base_url=live_server)
+    try:
+        registered = rest.post(
+            "/api/auth/register",
+            json={
+                "full_name": "MCP Isolation User",
+                "email": "mcp-isolation@example.com",
+                "business_name": "Isolated Co",
+                "password": "StrongPass123",
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        user_vendor = rest.post("/api/vendors", json={"name": "User Workspace Vendor"})
+        assert user_vendor.status_code == 201
+        user_vendor_id = user_vendor.json()["id"]
+
+        async def scenario():
+            async with create_mcp_http_client(
+                headers={"Authorization": f"Bearer {TEST_TOKEN}"}
+            ) as http_client:
+                async with streamable_http_client(url, http_client=http_client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        vendors = _parse_tool_result(
+                            await session.call_tool("list_vendors", {})
+                        )
+                        assert all(v["name"] != "User Workspace Vendor" for v in vendors)
+
+                        created = _parse_tool_result(
+                            await session.call_tool(
+                                "create_vendor", {"name": "Demo MCP Vendor"}
+                            )
+                        )
+                        return created["id"]
+
+        mcp_vendor_id = asyncio.run(scenario())
+        assert mcp_vendor_id != user_vendor_id
+
+        user_vendors = rest.get("/api/vendors").json()
+        assert [v["id"] for v in user_vendors] == [user_vendor_id]
+        assert all(v["name"] != "Demo MCP Vendor" for v in user_vendors)
+
+        # Demo REST login sees the MCP-created record and not the user's record.
+        rest.post("/api/auth/logout")
+        login = rest.post(
+            "/api/auth/login",
+            json={"email": TEST_EMAIL, "password": TEST_PASSWORD},
+        )
+        assert login.status_code == 200, login.text
+        demo_vendors = rest.get("/api/vendors").json()
+        assert any(v["id"] == mcp_vendor_id for v in demo_vendors)
+        assert all(v["id"] != user_vendor_id for v in demo_vendors)
+    finally:
+        rest.close()

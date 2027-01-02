@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app import services
 from app.config import Settings, get_settings
 from app.db import configure_database
-from app.models import Invoice, InvoiceStatus, Vendor
+from app.models import Invoice, InvoiceStatus, Vendor, Workspace, WorkspaceMembership
 from app.schemas import InvoiceCreate, VendorCreate
 
 DEMO_VENDORS = [
@@ -85,13 +85,13 @@ TRANSITIONS = {
 def init_db(settings: Settings | None = None) -> None:
     settings = settings or get_settings()
     database = configure_database(settings)
-    database.create_all()
+    database.migrate()
 
 
 def seed_demo(settings: Settings | None = None, today: date | None = None) -> dict[str, int]:
     settings = settings or get_settings()
     database = configure_database(settings)
-    database.create_all()
+    database.migrate()
     reference = today or date.today()
     result = {
         "vendors_created": 0,
@@ -101,22 +101,35 @@ def seed_demo(settings: Settings | None = None, today: date | None = None) -> di
     }
 
     with database.session_scope() as session:
-        existing_names = set(session.scalars(select(Vendor.name)))
+        workspace = services.get_or_create_demo_workspace(session)
+        existing_names = set(
+            session.scalars(
+                select(Vendor.name).where(Vendor.workspace_id == workspace.id)
+            )
+        )
         for name, email, phone in DEMO_VENDORS:
             if name in existing_names:
                 result["vendors_existing"] += 1
                 continue
             services.create_vendor(
-                session, VendorCreate(name=name, email=email, phone=phone)
+                session,
+                workspace.id,
+                VendorCreate(name=name, email=email, phone=phone),
             )
             result["vendors_created"] += 1
 
-        vendor_ids = {v.name: v.id for v in session.scalars(select(Vendor))}
+        vendor_ids = {
+            v.name: v.id
+            for v in session.scalars(
+                select(Vendor).where(Vendor.workspace_id == workspace.id)
+            )
+        }
 
         for spec in DEMO_INVOICES:
             vendor_id = vendor_ids[spec["vendor"]]
             duplicate = session.scalar(
                 select(Invoice.id).where(
+                    Invoice.workspace_id == workspace.id,
                     Invoice.vendor_id == vendor_id,
                     Invoice.invoice_number == spec["invoice_number"],
                 )
@@ -127,6 +140,7 @@ def seed_demo(settings: Settings | None = None, today: date | None = None) -> di
 
             invoice = services.create_invoice(
                 session,
+                workspace.id,
                 InvoiceCreate(
                     vendor_id=vendor_id,
                     invoice_number=spec["invoice_number"],
@@ -138,7 +152,7 @@ def seed_demo(settings: Settings | None = None, today: date | None = None) -> di
             )
             target_status: InvoiceStatus = spec["status"]
             for next_status in TRANSITIONS[target_status]:
-                services.update_invoice_status(session, invoice.id, next_status)
+                services.update_invoice_status(session, workspace.id, invoice.id, next_status)
             result["invoices_created"] += 1
 
     return result

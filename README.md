@@ -8,7 +8,7 @@ PayablesFlow is a vendor invoice and payment-obligation management platform for 
 - **Frontend**: React 19, TypeScript, Vite, React Router, plain CSS
 - **Database**: SQLite locally, PostgreSQL in production (`DATABASE_URL`)
 - **MCP**: Official Python MCP SDK (`MCPServer`), Streamable HTTP transport
-- **Auth**: Lightweight single demo user with signed HttpOnly session cookies for REST; independent bearer token for MCP
+- **Auth**: Registered user accounts plus preserved demo account, signed HttpOnly session cookies for REST; Argon2id password hashes; independent bearer token for MCP
 - **Tests**: pytest, httpx, official MCP client, opt-in PostgreSQL integration tests, Playwright E2E
 
 ## Architecture
@@ -18,7 +18,7 @@ Single FastAPI ASGI application exposing:
 | Path | Purpose | Auth |
 | --- | --- | --- |
 | `/health`, `/api/health` | Deployment health check including database ping | Public |
-| `/api/auth/login`, `/api/auth/logout`, `/api/auth/me` | Demo session login/logout/session check | Login public; `me` requires cookie |
+| `/api/auth/login`, `/api/auth/register`, `/api/auth/logout`, `/api/auth/me` | Session login, self-registration, logout, session check | Login/register public; `me` requires cookie |
 | `/api/*` (vendors, invoices, summary) | REST API | HttpOnly `pf_session` cookie |
 | `/mcp`, `/mcp/` | MCP Streamable HTTP endpoint (both served directly, no redirect) | `Authorization: Bearer <MCP_BEARER_TOKEN>` |
 | `/docs` | OpenAPI documentation | Public |
@@ -34,7 +34,7 @@ Key decisions:
 - **Editing**: only `draft` invoices may be edited (`PATCH /api/invoices/{id}` / MCP `update_invoice`).
 - **Single service layer**: REST routes (`app/api.py`), auth routes (`app/auth.py`), and MCP tools (`app/mcp_server.py`) share `app/services.py` and the same database.
 - **Transactions**: service writes commit once and roll back on any error (`_transaction` helper in `app/services.py`).
-- **Demo authentication**: `POST /api/auth/login` checks `DEMO_USER_EMAIL` / `DEMO_USER_PASSWORD` with constant-time comparison and sets an HMAC-SHA256 signed session cookie (`pf_session`) with `HttpOnly`, `Secure` (configurable), `SameSite`, max-age, and path `/`. All business REST endpoints depend on this cookie. MCP uses only its bearer middleware and is unaffected by cookie auth.
+- **Authentication and accounts**: `POST /api/auth/register` validates full name, work email, business name, and password, hashes passwords with Argon2id, and atomically creates a user, an isolated workspace, and an owner membership. Duplicate emails are rejected case-insensitively. `POST /api/auth/login` checks the demo environment credentials (constant-time comparison) or a registered account password, then sets an HMAC-SHA256 signed session cookie (`pf_session`) with `HttpOnly`, `Secure` (configurable), `SameSite`, max-age, path `/`, and `Partitioned` when cross-site. All business REST endpoints require this cookie and filter every query by the authenticated user's workspace. MCP uses only its bearer middleware and is unaffected by cookie auth.
 - **CORS and hosts**: `CORS_ORIGINS` (exact origins, credentials enabled), `TRUSTED_HOSTS`, and MCP host/origin allowlists (`MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS`) are environment-configurable.
 - **Database URL normalization**: `postgres://` and `postgresql://` URLs are converted to `postgresql+psycopg://` automatically, so Render's `DATABASE_URL` works unchanged.
 - **Validation**: vendor existence, unique invoice number per vendor, `due_date >= issue_date`, monetary format, allowed status transitions, 404/409/422 errors.
@@ -47,20 +47,25 @@ backend/
   app/
     config.py      # environment settings and database URL normalization
     money.py       # Decimal <-> paise conversion
-    db.py          # engine, session factory, Base
-    models.py      # Vendor, Invoice, InvoiceStatus, transitions
+    db.py          # engine, session factory, Base, migration entry point
+    models.py      # Workspace, User, WorkspaceMembership, Vendor, Invoice, status transitions
     schemas.py     # Pydantic request/response schemas
     services.py    # shared business logic (REST + MCP)
-    auth.py        # demo login, signed HttpOnly cookie, current-user dependency
+    auth.py        # login/register/logout, Argon2 hashing, rate limiting, signed cookie, principal
     api.py         # health + protected /api routes
     mcp_server.py  # MCP tools + bearer auth and /mcp path-normalization ASGI middleware
     cli.py         # init-db and idempotent seed-demo commands
-    main.py        # create_app() factory, lifespan, CORS/trusted hosts, mount /mcp
+    main.py        # create_app() factory, lifespan migrations, CORS/trusted hosts, mount /mcp
+    migrations.py  # programmatic Alembic upgrade helper
+  alembic.ini
+  migrations/      # baseline + accounts/workspaces migration with data backfill
   tests/
     test_money.py
     test_services.py
     test_api.py
     test_auth.py
+    test_registration.py
+    test_migrations.py
     test_mcp.py
     test_cli.py
     test_postgres_integration.py   # opt-in via TEST_POSTGRES_URL
@@ -103,16 +108,16 @@ The `--factory` flag is required because the app is created by `create_app()` af
 ### Local cookie note
 For local HTTP development set `COOKIE_SECURE=false` in `backend/.env` and keep `COOKIE_SAMESITE=lax`. In production use `COOKIE_SECURE=true` and `COOKIE_SAMESITE=none` when the frontend and API are on different sites (or `lax` for same-site).
 
-## Demo login
+## Accounts and demo login
 
-The app has a single configurable demo user:
+Reviewers can create an account from the sign-up screen (`/signup` or `/?mode=register`). Registration creates a dedicated workspace for the business with the new user as owner, signs them in with the same HttpOnly session cookie, and redirects to the dashboard. Password requirements are at least 8 characters with uppercase, lowercase, and a number. Passwords are stored only as Argon2id hashes. Registration is rate limited per client IP (`REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS`, default 10 per 900 seconds).
+
+The original configurable demo account is preserved:
 
 - Email: `DEMO_USER_EMAIL`
 - Password: `DEMO_USER_PASSWORD`
 
-Open the frontend, sign in on the login screen, and use the sidebar **Sign out** button to end the session. The session cookie is HttpOnly and signed with `SESSION_SECRET`; it is never stored in `localStorage` or browser JavaScript.
-
-Local `.env.example` demo placeholders are for development only. Set a real password and secrets before exposing the service.
+The demo login continues to access the existing demo workspace. Existing production vendors and invoices are backfilled into that workspace by migration `0002_accounts_workspaces` without deletion or reset. Local `.env.example` demo placeholders are for development only. Set a real password and secrets before exposing the service.
 
 ## Environment variables
 
@@ -132,7 +137,10 @@ Local `.env.example` demo placeholders are for development only. Set a real pass
 | `TRUSTED_HOSTS` | Yes (prod) | `127.0.0.1,localhost,testserver` | Comma-separated allowed Host headers; set to API hostname in production |
 | `MCP_ALLOWED_HOSTS` | Yes (prod) | localhost patterns | Comma-separated host patterns allowed by MCP transport security |
 | `MCP_ALLOWED_ORIGINS` | Yes (prod) | localhost patterns | Comma-separated Origin patterns allowed for `/mcp` and `/mcp/` |
-| `AUTO_CREATE_TABLES` | No | `true` | Create missing tables on startup (idempotent) |
+| `MCP_WORKSPACE_SLUG` | No | `demo` | Workspace used by the static MCP bearer token |
+| `REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS` | No | `10` | Max registration attempts per client IP per process/window |
+| `REGISTRATION_RATE_LIMIT_WINDOW_SECONDS` | No | `900` | Registration rate-limit window in seconds |
+| `AUTO_CREATE_TABLES` | No | `true` | Run safe, idempotent Alembic migrations on startup |
 
 ### Frontend
 
@@ -146,9 +154,11 @@ See `.env.example` for local example values. Never commit `.env` files or real c
 
 ```bash
 cd backend
-uv run python -m app.cli init-db     # idempotent create_all
+uv run python -m app.cli init-db     # safe, idempotent Alembic upgrade to head
 uv run python -m app.cli seed-demo   # idempotent demo vendors/invoices; never deletes
 ```
+
+Migrations use Alembic under `backend/migrations/`. `0001_baseline` creates the original vendors/invoices schema for fresh databases or adopts an existing schema, and `0002_accounts_workspaces` adds users, workspaces, memberships, and `workspace_id` columns. Existing vendors and invoices are backfilled to the `demo` workspace in place; no production data is deleted or reset. Startup runs `alembic upgrade head` when `AUTO_CREATE_TABLES=true`.
 
 `seed-demo` inserts 3 demo vendors and 6 invoices covering draft, pending approval, overdue, approved, rejected and paid statuses. Re-running skips existing records and reports created/existing counts as JSON.
 
@@ -165,6 +175,7 @@ Public:
 
 - `GET /health`, `GET /api/health`
 - `POST /api/auth/login` - `{email, password}`; sets `pf_session` HttpOnly cookie
+- `POST /api/auth/register` - `{full_name, email, business_name, password}`; creates user + workspace atomically, sets session cookie, returns 201 (409 duplicate email, 422 validation, 429 rate limited)
 - `POST /api/auth/logout` - clears session cookie
 
 Cookie protected (`pf_session`):
@@ -188,6 +199,8 @@ Endpoint: `POST/GET/DELETE <host>/mcp` (Streamable HTTP), requiring `Authorizati
 Canonical production Claude MCP URL (Railway): `https://backend-payables.up.railway.app/mcp`
 
 Tools: `create_vendor`, `create_invoice`, `list_vendors`, `list_invoices`, `update_invoice`, `update_invoice_status`, `get_payables_summary`.
+
+MCP workspace scope: the static `MCP_BEARER_TOKEN` is bound to one workspace selected by `MCP_WORKSPACE_SLUG` (default `demo`). It operates only on that workspace and never on registered users' workspaces. Registered users' REST workspaces are isolated from each other and from the demo workspace. Per-user MCP workspace selection would require issuing per-workspace MCP credentials; it is intentionally not enabled for the shared static token.
 
 Local example MCP client configuration:
 
@@ -232,9 +245,9 @@ See [RENDER_DEPLOYMENT.md](RENDER_DEPLOYMENT.md) for the complete Render guide (
 
 ## Security limitations
 
-- Demo authentication is a single shared user with static credentials from environment variables; there is no user database, registration, password reset, MFA, role-based access control, or per-user audit trail.
-- There is no login rate limiting or lockout.
+- Registration supports single-user-owned workspaces; there is no password reset, email verification, MFA, team invitations, role-based access control, or per-user audit trail.
+- Registration is rate limited per client IP in each backend process (in-memory); login currently has no rate limiting or lockout. Use a shared rate-limit store if running multiple replicas.
 - CSRF protection relies on `SameSite` cookies and JSON-only CORS; there is no separate CSRF token.
-- MCP uses a single static bearer token with no per-client tokens, scopes, or rotation.
+- MCP uses a single static bearer token bound to one configured workspace (`MCP_WORKSPACE_SLUG`, default `demo`), with no per-user tokens, scopes, rotations, or MCP access to registered workspaces.
 - `/docs` and OpenAPI remain public unless disabled at deployment.
-- Schema creation uses `create_all`; no Alembic migrations are included.
+- Migrations run at startup; avoid running multiple migrating replicas simultaneously without a deployment gate.

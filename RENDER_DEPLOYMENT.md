@@ -45,7 +45,7 @@ Render's `connectionString` property has the form `postgresql://USER:PASSWORD@IN
 - Start command: `uv run --no-sync python -m app.cli init-db && uv run --no-sync uvicorn app.main:create_app --factory --host 0.0.0.0 --port $PORT`
 - Health check path: `/health` (HTTP GET, must return 2xx/3xx within 5 seconds; `/health` runs a database `SELECT 1` and returns 503 if the database is unreachable)
 
-`init-db` is idempotent (`create_all` only creates missing tables). `AUTO_CREATE_TABLES=true` also creates missing tables during startup.
+`init-db` runs idempotent Alembic migrations to head (`0001_baseline`, then `0002_accounts_workspaces`). `AUTO_CREATE_TABLES=true` also runs migrations during startup. Existing vendors/invoices are backfilled into the `demo` workspace in place; no data is dropped or reset.
 
 ### 3. React static site (`payablesflow-web`)
 
@@ -167,7 +167,7 @@ Notes:
 
 ## Database initialization and demo seeding
 
-- Tables are initialized automatically on every boot (`AUTO_CREATE_TABLES=true`) and by `init-db` in the start command. Both only create missing tables; they never drop tables.
+- Tables are migrated automatically on every boot (`AUTO_CREATE_TABLES=true`) and by `init-db` in the start command. Migrations are additive: existing vendors/invoices are backfilled into the demo workspace and never dropped.
 - Seeding is optional and must be run once after the API is healthy. In the Render Dashboard, open the **payablesflow-api** service -> **Shell** (or create a One-off Job that runs the command) and run:
 
 ```bash
@@ -200,10 +200,11 @@ Then in a browser:
 4. Confirm in browser dev tools that `pf_session` is `HttpOnly`, `Secure`, and `SameSite=None` (or `Lax` if configured).
 5. Refresh a deep link such as `/invoices/1`; the SPA rewrite should serve the app without a Render 404.
 6. Confirm network requests from the frontend go to the deployed API origin (`VITE_API_BASE_URL`) with credentials.
+7. Open `/signup` (or `/?mode=register`), create a new account, and confirm the dashboard starts empty and isolated from demo data; sign out and sign back in with the new account.
 
 ## Demo login
 
-The single demo user is configured through backend environment variables:
+Reviewers can self-register at `/signup` or `/?mode=register`. Registration atomically creates a user, workspace, and owner membership, hashes the password with Argon2id, and sets the same HttpOnly session cookie. The preserved demo user is configured through backend environment variables:
 
 - Email: value of `DEMO_USER_EMAIL`
 - Password: value of `DEMO_USER_PASSWORD`
@@ -248,11 +249,13 @@ Example MCP client configuration (Claude Desktop style):
 
 Tools exposed: `create_vendor`, `create_invoice`, `list_vendors`, `list_invoices`, `update_invoice`, `update_invoice_status`, `get_payables_summary`.
 
+The static MCP bearer token is scoped to the workspace named by `MCP_WORKSPACE_SLUG` (default `demo`). It cannot access registered users' workspaces, and new accounts never share the demo workspace.
+
 ## Operational notes
 
 - Use HTTPS only; Render provides managed TLS on `*.onrender.com` and custom domains.
 - Use a strong unique `DEMO_USER_PASSWORD`; the demo auth is intentionally single-user and is not a full identity system.
 - PostgreSQL backups and point-in-time recovery depend on the Render plan; configure backups before relying on production data.
-- Schema management uses SQLAlchemy `create_all`; no Alembic migrations are included. Adopt a migration tool before making breaking model changes.
+- Schema management uses Alembic migrations under `backend/migrations/`; startup and `init-db` run `upgrade head`. Never edit production data manually; deploy new revisions through code. Registration is rate limited per client IP per process (`REGISTRATION_RATE_LIMIT_MAX_ATTEMPTS`, `REGISTRATION_RATE_LIMIT_WINDOW_SECONDS`).
 - Health checks call the database (`SELECT 1`) and return 503 if it is unreachable.
 - Keep `MCP_ALLOWED_HOSTS`, `TRUSTED_HOSTS`, `MCP_ALLOWED_ORIGINS`, and `CORS_ORIGINS` updated whenever custom domains are added.

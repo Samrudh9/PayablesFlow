@@ -2,6 +2,13 @@ export interface AuthUser {
   email: string
 }
 
+export interface RegisterInput {
+  full_name: string
+  email: string
+  business_name: string
+  password: string
+}
+
 export type InvoiceStatus =
   | 'draft'
   | 'pending_approval'

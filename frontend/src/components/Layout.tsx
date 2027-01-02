@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
+import { SuccessBanner } from './StateViews'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', end: true },
@@ -10,9 +11,11 @@ const NAV_ITEMS = [
 interface LayoutProps {
   userEmail: string
   onLogout: () => void
+  notice?: string | null
+  onDismissNotice?: () => void
 }
 
-export function Layout({ userEmail, onLogout }: LayoutProps) {
+export function Layout({ userEmail, onLogout, notice, onDismissNotice }: LayoutProps) {
   const [navOpen, setNavOpen] = useState(false)
 
   return (
@@ -73,6 +76,20 @@ export function Layout({ userEmail, onLogout }: LayoutProps) {
 
       <main className="main">
         <div className="content">
+          {notice && (
+            <div className="page-notice">
+              <SuccessBanner message={notice} />
+              {onDismissNotice && (
+                <button
+                  type="button"
+                  className="btn btn-small btn-secondary"
+                  onClick={onDismissNotice}
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          )}
           <Outlet />
         </div>
       </main>

@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     mcp_bearer_token: str = Field(min_length=1)
     mcp_allowed_hosts: str = Field(default="127.0.0.1:*,localhost:*,[::1]:*")
     mcp_allowed_origins: str = Field(default="http://127.0.0.1:*,http://localhost:*,http://[::1]:*")
+    mcp_workspace_slug: str = Field(default="demo", min_length=1, max_length=255)
 
     session_secret: str = Field(min_length=32)
     demo_user_email: str = Field(min_length=3, max_length=255)
@@ -29,6 +30,8 @@ class Settings(BaseSettings):
     cookie_secure: bool = Field(default=True)
     cookie_samesite: Literal["lax", "strict", "none"] = Field(default="lax")
     session_ttl_seconds: int = Field(default=28_800, gt=0)
+    registration_rate_limit_max_attempts: int = Field(default=10, ge=1, le=1000)
+    registration_rate_limit_window_seconds: int = Field(default=900, ge=1)
 
     cors_origins: str = Field(default="http://localhost:5173,http://127.0.0.1:5173")
     trusted_hosts: str = Field(default="127.0.0.1,localhost,testserver")
